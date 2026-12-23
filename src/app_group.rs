@@ -168,6 +168,8 @@ impl AppGroup {
 #[derive(Debug, Clone, Serialize, Deserialize, CosmicConfigEntry)]
 pub struct AppLibraryConfig {
     pub(crate) groups: Vec<AppGroup>,
+    /// Fill the screen like a home screen, with controls sized for touch.
+    pub(crate) tablet_mode: bool,
 }
 
 impl AppLibraryConfig {
@@ -317,6 +319,7 @@ impl Default for AppLibraryConfig {
                     },
                 },
             ],
+            tablet_mode: false,
         }
     }
 }

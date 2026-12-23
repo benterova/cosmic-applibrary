@@ -19,6 +19,7 @@ run = Run
 run-on = Run on { $gpu }
 run-on-default = (Default)
 remove = Move to library home
+move-to = Move to { $folder }
 create-new = Create new folder
 add-group = Add group
 delete = Delete

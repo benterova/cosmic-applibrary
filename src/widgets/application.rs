@@ -7,7 +7,8 @@ use cosmic::iced::clipboard::mime::{AllowedMimeTypes, AsMimeTypes};
 use cosmic::iced::core::alignment::Horizontal;
 use cosmic::iced::core::widget::{Operation, Tree, tree};
 use cosmic::iced::core::{
-    Alignment, Clipboard, Event, Length, Rectangle, Shell, Widget, layout, mouse, overlay, renderer,
+    Alignment, Clipboard, Event, Length, Point, Rectangle, Shell, Widget, layout, mouse, overlay,
+    renderer, touch, window,
 };
 use cosmic::iced::widget::{column, text};
 use cosmic::iced::{Size, Vector};
@@ -21,8 +22,14 @@ use std::iter;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 pub const MIME_TYPE: &str = "text/uri-list";
+
+/// How long a finger has to rest on an application to open its context menu.
+const LONG_PRESS: Duration = Duration::from_millis(500);
+/// Movement that turns a press into a scroll. Matches the threshold of the scrollable.
+const LONG_PRESS_SLOP: f32 = 10.0;
 
 /// A widget that can be dragged and dropped.
 #[allow(missing_debug_implementations)]
@@ -32,6 +39,7 @@ pub struct ApplicationButton<'a, Message> {
 
     // Optional icon, and text
     source_icon: Option<Element<'a, Message>>,
+    tablet_mode: bool,
 }
 
 impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
@@ -50,7 +58,9 @@ impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
         on_start: Option<Message>,
         on_finish: Option<Message>,
         on_cancel: Option<Message>,
+        tablet_mode: bool,
     ) -> Self {
+        let icon_size = if tablet_mode { 96.0 } else { 72.0 };
         let cosmic::cosmic_theme::Spacing {
             space_xxs, space_s, ..
         } = theme::active().cosmic().spacing;
@@ -93,8 +103,8 @@ impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
                     icon_handle
                         .clone()
                         .icon()
-                        .width(Length::Fixed(72.0))
-                        .height(Length::Fixed(72.0)),
+                        .width(Length::Fixed(icon_size))
+                        .height(Length::Fixed(icon_size)),
                     container(
                         text(name)
                             .size(14.0)
@@ -106,7 +116,7 @@ impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
                     .height(Length::Fixed(40.0))
                 ]
                 .width(Length::Fixed(120.0))
-                .height(Length::Fixed(120.0))
+                .height(Length::Fixed(icon_size + 48.0))
                 .spacing(space_xxs)
                 .align_x(Alignment::Center)
                 .width(Length::Fill),
@@ -123,8 +133,8 @@ impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
                 icon_handle
                     .clone()
                     .icon()
-                    .width(Length::Fixed(72.0))
-                    .height(Length::Fixed(72.0))
+                    .width(Length::Fixed(icon_size))
+                    .height(Length::Fixed(icon_size))
                     .into(),
                 tree::State::None,
                 cosmic::iced::Vector::ZERO,
@@ -139,6 +149,20 @@ impl<'a, Message: Clone + 'static> ApplicationButton<'a, Message> {
             content,
             on_right_release: Box::new(on_right_release),
             source_icon,
+            tablet_mode,
+        }
+    }
+}
+
+impl<Message> ApplicationButton<'_, Message> {
+    /// Bounds passed with a request for the context menu.
+    fn menu_anchor(&self, layout: layout::Layout<'_>) -> Rectangle {
+        if self.tablet_mode {
+            // Relative to the surface. The grid does not report its scroll offset in tablet mode,
+            // because every report rebuilds the whole view.
+            layout.bounds() - layout.virtual_offset()
+        } else {
+            layout.bounds()
         }
     }
 }
@@ -297,6 +321,61 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let state = tree.state.downcast_mut::<State>();
+        let mut event = event;
+        // Sent to the button in place of the event that completes a long press, so that lifting
+        // the finger does not launch the application as well.
+        let lost;
+
+        if self.tablet_mode {
+            match event {
+                Event::Touch(touch::Event::FingerPressed { id, position })
+                    if cursor_position.is_over(layout.bounds()) =>
+                {
+                    let deadline = Instant::now() + LONG_PRESS;
+                    state.long_press = Some(LongPress {
+                        finger: *id,
+                        position: *position,
+                        deadline,
+                        fired: false,
+                    });
+                    shell.request_redraw_at(deadline);
+                }
+                Event::Touch(touch::Event::FingerPressed { .. }) => state.long_press = None,
+                Event::Touch(touch::Event::FingerMoved { id, position }) => {
+                    if let Some(press) = state.long_press.filter(|press| press.finger == *id) {
+                        if press.fired {
+                            // Keep the grid still below the open menu.
+                            shell.capture_event();
+                            return;
+                        }
+                        if press.position.distance(*position) >= LONG_PRESS_SLOP {
+                            state.long_press = None;
+                        }
+                    }
+                }
+                Event::Touch(
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
+                ) => state.long_press = None,
+                Event::Window(window::Event::RedrawRequested(now)) => {
+                    if let Some(press) = state.long_press.as_mut().filter(|press| !press.fired) {
+                        if *now >= press.deadline {
+                            press.fired = true;
+                            shell.publish(self.on_right_release.as_ref()(self.menu_anchor(layout)));
+                            lost = Event::Touch(touch::Event::FingerLost {
+                                id: press.finger,
+                                position: press.position,
+                            });
+                            event = &lost;
+                        } else {
+                            shell.request_redraw_at(press.deadline);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -308,8 +387,6 @@ where
             viewport,
         );
 
-        let state = tree.state.downcast_mut::<State>();
-
         if cursor_position.is_over(layout.bounds()) {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -319,7 +396,7 @@ where
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
                     if state.right_press =>
                 {
-                    shell.publish(self.on_right_release.as_ref()(layout.bounds()));
+                    shell.publish(self.on_right_release.as_ref()(self.menu_anchor(layout)));
                     state.right_press = false;
                     shell.capture_event();
                 }
@@ -434,6 +511,15 @@ impl AsMimeTypes for AppletString {
 #[derive(Debug, Default, Clone)]
 pub struct State {
     right_press: bool,
+    long_press: Option<LongPress>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LongPress {
+    finger: touch::Finger,
+    position: Point,
+    deadline: Instant,
+    fired: bool,
 }
 
 pub fn app_source_icon(handle: widget::icon::Handle) -> widget::Icon {

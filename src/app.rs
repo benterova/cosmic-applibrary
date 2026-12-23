@@ -24,7 +24,7 @@ use cosmic::{
         self,
         shell::wlr_layer::{Anchor, KeyboardInteractivity},
     },
-    cosmic_config::{Config, CosmicConfigEntry},
+    cosmic_config::{Config, ConfigGet, CosmicConfigEntry},
     cosmic_theme::Spacing,
     dbus_activation,
     desktop::{DesktopEntryData, IconSourceExt, fde::PathSource, gpu, load_desktop_file},
@@ -122,6 +122,12 @@ static LOCAL: LazyLock<String> = LazyLock::new(|| fl!("local"));
 static NIX: LazyLock<String> = LazyLock::new(|| fl!("nix"));
 static SNAP: LazyLock<String> = LazyLock::new(|| fl!("snap"));
 static SYSTEM: LazyLock<String> = LazyLock::new(|| fl!("system"));
+
+/// Space at the left and right of the grid in tablet mode.
+const TABLET_MARGIN: f32 = 24.;
+const TABLET_CELL_WIDTH: f32 = 144.;
+/// Makes a button with one line of body text 48 pixels high.
+const TABLET_BUTTON_PADDING: u16 = 14;
 
 static NEW_GROUP_WINDOW_ID: LazyLock<SurfaceId> = LazyLock::new(SurfaceId::unique);
 static NEW_GROUP_AUTOSIZE_ID: LazyLock<cosmic::widget::Id> =
@@ -364,6 +370,12 @@ impl CosmicAppLibrary {
                 .is_none_or(|i| i.elapsed() >= Duration::from_millis(100))
         {
             self.surface_state = SurfaceState::WaitingToBeShown;
+            // The process stays resident, so pick up a change of the setting here.
+            self.config.tablet_mode = self
+                .helper
+                .as_ref()
+                .and_then(|helper| helper.get("tablet_mode").ok())
+                .unwrap_or_default();
             self.edit_name = None;
             self.search_value = "".to_string();
             self.scroll_offset = 0.0;
@@ -377,13 +389,15 @@ impl CosmicAppLibrary {
                     // Blur is sent with the padding in handle_overlap
                     blur: Some(false),
                 },
-                move |_: &mut CosmicAppLibrary| SctkLayerSurfaceSettings {
+                move |app: &mut CosmicAppLibrary| SctkLayerSurfaceSettings {
                     id: SurfaceId::RESERVED,
                     keyboard_interactivity: KeyboardInteractivity::Exclusive,
                     anchor: Anchor::all(),
                     namespace: "app-library".into(),
                     size: Some((None, None)),
-                    exclusive_zone: -1,
+                    // Respecting other exclusive zones keeps the panel visible and shrinks the
+                    // grid while the on-screen keyboard is open.
+                    exclusive_zone: if app.config.tablet_mode { 0 } else { -1 },
                     ..Default::default()
                 },
                 None,
@@ -417,7 +431,9 @@ impl CosmicAppLibrary {
         let margin = self.layer_padding();
         cmds.push(set_padding::<()>(SurfaceId::RESERVED, margin).discard());
         cmds.push(
-            if self.core.system_theme().cosmic().frosted_system_interface {
+            if self.core.system_theme().cosmic().frosted_system_interface
+                && !self.config.tablet_mode
+            {
                 task::effect(Action::PlatformSpecific(
                     platform_specific::Action::Wayland(
                         cosmic::iced::runtime::platform_specific::wayland::Action::BlurSurface(
@@ -446,12 +462,45 @@ impl CosmicAppLibrary {
     }
 
     fn layer_padding(&self) -> IcedMargin {
+        if self.config.tablet_mode {
+            return IcedMargin::default();
+        }
         IcedMargin {
             #[allow(clippy::cast_possible_truncation)]
             top: self.margin as i32 + 16,
             left: ((self.size.width - 1200.) / 2.).max(0.) as i32,
             right: ((self.size.width - 1200.) / 2.).max(0.) as i32,
             bottom: (self.size.height - 690. - 16. - self.margin).max(0.) as i32,
+        }
+    }
+
+    /// Number of applications in a row of the grid.
+    fn columns(&self) -> usize {
+        if self.config.tablet_mode {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let columns = ((self.size.width - 2. * TABLET_MARGIN) / TABLET_CELL_WIDTH) as usize;
+            columns.max(1)
+        } else {
+            7
+        }
+    }
+
+    /// Scroll position, between 0 and 1, of the row that contains an entry.
+    fn relative_row(&self, i: usize) -> f32 {
+        let columns = self.columns();
+        ((i / columns) as f32 / ((self.entry_path_input.len() / columns) as f32).max(1.)).max(0.0)
+    }
+
+    /// Entry of the context menu.
+    fn menu_item<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> cosmic::widget::Button<'a, Message> {
+        let button = menu_button(content);
+        if self.config.tablet_mode {
+            button.padding([TABLET_BUTTON_PADDING, theme::spacing().space_m])
+        } else {
+            button
         }
     }
 
@@ -481,6 +530,8 @@ enum Message {
     Activate,
     UpdateFocused(Option<widget::Id>),
     InputChanged(String),
+    /// Text typed while nothing has the focus.
+    TypeToSearch(String),
     KeyboardNav(keyboard_nav::Action),
     PrevRow,
     NextRow,
@@ -522,6 +573,7 @@ enum Message {
     UnPinFromAppTray(usize),
     AppListConfig(AppListConfig),
     Opened(Size, SurfaceId),
+    Resized(Size),
     Overlap(OverlapNotifyEvent),
     Output(OutputEvent),
 }
@@ -529,6 +581,7 @@ enum Message {
 #[derive(Clone, Debug)]
 enum MenuAction {
     Remove,
+    MoveTo(usize),
     DesktopAction(String),
 }
 
@@ -714,8 +767,7 @@ impl cosmic::Application for CosmicAppLibrary {
                     .as_ref()
                     .and_then(|focused| self.entry_ids.iter().position(|i| i == focused))
                     .unwrap_or(0);
-                let y =
-                    ((i / 7) as f32 / ((self.entry_path_input.len() / 7) as f32).max(1.)).max(0.0);
+                let y = self.relative_row(i);
 
                 return iced_runtime::task::widget(operation::scrollable::snap_to(
                     self.scrollable_id.clone(),
@@ -753,7 +805,7 @@ impl cosmic::Application for CosmicAppLibrary {
                     .focused_id
                     .as_ref()
                     .and_then(|focused| self.entry_ids.iter().position(|i| i == focused))
-                    .unwrap_or(self.entry_ids.len().saturating_add(6));
+                    .unwrap_or(self.entry_ids.len().saturating_add(self.columns() - 1));
                 if i == 0 {
                     self.focused_id = None;
 
@@ -764,9 +816,8 @@ impl cosmic::Application for CosmicAppLibrary {
                             .map(|id| cosmic::Action::App(Message::UpdateFocused(Some(id)))),
                     ]);
                 }
-                i = i.saturating_sub(7);
-                let y =
-                    ((i / 7) as f32 / ((self.entry_path_input.len() / 7) as f32).max(1.)).max(0.0);
+                i = i.saturating_sub(self.columns());
+                let y = self.relative_row(i);
 
                 let Some(focused) = self.entry_ids.get(i).cloned() else {
                     return Task::none();
@@ -785,12 +836,13 @@ impl cosmic::Application for CosmicAppLibrary {
                 ]);
             }
             Message::NextRow => {
+                let columns = self.columns() as i32;
                 let mut i: i32 = self
                     .focused_id
                     .as_ref()
                     .and_then(|focused| self.entry_ids.iter().position(|i| i == focused))
                     .map(|i| i as i32)
-                    .unwrap_or(-7);
+                    .unwrap_or(-columns);
                 if i == self.entry_ids.len() as i32 - 1 {
                     self.focused_id = None;
                     return iced::Task::batch(vec![
@@ -800,14 +852,13 @@ impl cosmic::Application for CosmicAppLibrary {
                             .map(|id| cosmic::Action::App(Message::UpdateFocused(Some(id)))),
                     ]);
                 }
-                i += 7;
+                i += columns;
                 i = i.min(self.entry_ids.len() as i32 - 1);
                 let Some(focused) = self.entry_ids.get(i as usize).cloned() else {
                     return Task::none();
                 };
                 self.focused_id = Some(focused.clone());
-                let y =
-                    ((i / 7) as f32 / ((self.entry_path_input.len() / 7) as f32).max(1.)).max(0.0);
+                let y = self.relative_row(i as usize);
 
                 return Task::batch(vec![
                     iced_runtime::task::widget(operation::scrollable::snap_to(
@@ -825,10 +876,30 @@ impl cosmic::Application for CosmicAppLibrary {
                 self.search_value = value;
                 return self.filter_apps();
             }
+            Message::TypeToSearch(value) => {
+                if self.config.tablet_mode
+                    && self.surface_state == SurfaceState::Visible
+                    && self.cur_group.is_none()
+                    && self.menu.is_none()
+                    && self.new_group.is_none()
+                    && self.group_to_delete.is_none()
+                {
+                    self.search_value.push_str(&value);
+                    return Task::batch(vec![
+                        text_input::focus(SEARCH_ID.clone())
+                            .chain(text_input::move_cursor_to_end(SEARCH_ID.clone())),
+                        self.filter_apps(),
+                    ]);
+                }
+            }
             Message::Layer(e, id) => {
                 match e {
                     LayerEvent::Focused if self.menu.is_none() => {
                         if id == SurfaceId::RESERVED {
+                            // Focus on the search field would open the on-screen keyboard.
+                            if self.config.tablet_mode {
+                                return Task::none();
+                            }
                             return text_input::focus(SEARCH_ID.clone()).chain(
                                 iced_runtime::task::widget(find_focused()).map(|id| {
                                     cosmic::Action::App(Message::UpdateFocused(Some(id)))
@@ -923,7 +994,7 @@ impl cosmic::Application for CosmicAppLibrary {
                 self.scroll_offset = 0.0;
                 self.scrollable_id = Id::new(format!("group-{}", group.unwrap_or(usize::MAX)));
                 let mut cmds = vec![self.filter_apps()];
-                if self.cur_group.is_none() {
+                if self.cur_group.is_none() && !self.config.tablet_mode {
                     cmds.push(text_input::focus(SEARCH_ID.clone()));
                 }
                 return iced::Task::batch(cmds);
@@ -1104,6 +1175,17 @@ impl cosmic::Application for CosmicAppLibrary {
                             }
                             tasks.push(self.filter_apps());
                         }
+                        MenuAction::MoveTo(group) => {
+                            let id = info.id.clone();
+                            self.config.remove_entry(self.cur_group, &id);
+                            self.config.add_entry(Some(group), &id);
+                            if let Some(helper) = self.helper.as_ref()
+                                && let Err(err) = self.config.write_entry(helper)
+                            {
+                                error!("{:?}", err);
+                            }
+                            tasks.push(self.filter_apps());
+                        }
                         MenuAction::DesktopAction(name) => {
                             let info = Arc::clone(info);
                             return request_token(
@@ -1243,6 +1325,11 @@ impl cosmic::Application for CosmicAppLibrary {
                 }
                 return Task::batch(tasks);
             }
+            Message::Resized(size) => {
+                if self.config.tablet_mode {
+                    self.size = size;
+                }
+            }
             Message::Overlap(overlap_notify_event) => match overlap_notify_event {
                 OverlapNotifyEvent::OverlapLayerAdd {
                     identifier,
@@ -1333,7 +1420,7 @@ impl cosmic::Application for CosmicAppLibrary {
 
                 for (j, gpu) in gpus.iter().enumerate() {
                     list_column.push(
-                        menu_button(text::body(format!(
+                        self.menu_item(text::body(format!(
                             "{} {}",
                             fl!("run-on", gpu = gpu.name.as_str()),
                             if Some(j) == default_idx {
@@ -1348,7 +1435,7 @@ impl cosmic::Application for CosmicAppLibrary {
                 }
             } else {
                 list_column.push(
-                    menu_button(text::body(RUN.clone()))
+                    self.menu_item(text::body(RUN.clone()))
                         .on_press(Message::ActivateApp(*i, None))
                         .into(),
                 );
@@ -1358,7 +1445,7 @@ impl cosmic::Application for CosmicAppLibrary {
                 list_column.push(divider::horizontal::light().into());
                 for action in menu.desktop_actions.iter() {
                     list_column.push(
-                        menu_button(text::body(&action.name))
+                        self.menu_item(text::body(&action.name))
                             .on_press(Message::SelectAction(MenuAction::DesktopAction(
                                 action.name.clone(),
                             )))
@@ -1373,36 +1460,53 @@ impl cosmic::Application for CosmicAppLibrary {
                 svg::Style { color: Some(color) }
             });
             let is_pinned = self.app_list_config.favorites.iter().any(|p| p == &menu.id);
-            let pin_to_app_tray = menu_button(
-                if is_pinned {
-                    row![
-                        icon::icon(icon::from_name("checkbox-checked-symbolic").size(16).into())
+            let pin_to_app_tray = self
+                .menu_item(
+                    if is_pinned {
+                        row![
+                            icon::icon(
+                                icon::from_name("checkbox-checked-symbolic").size(16).into()
+                            )
                             .class(cosmic::theme::Svg::Custom(svg_accent.clone())),
-                        text::body(fl!("pin-to-app-tray"))
-                    ]
+                            text::body(fl!("pin-to-app-tray"))
+                        ]
+                    } else {
+                        row![
+                            space::horizontal().width(16.0),
+                            text::body(fl!("pin-to-app-tray"))
+                        ]
+                    }
+                    .spacing(space_xxs),
+                )
+                .on_press(if is_pinned {
+                    Message::UnPinFromAppTray(*i)
                 } else {
-                    row![
-                        space::horizontal().width(16.0),
-                        text::body(fl!("pin-to-app-tray"))
-                    ]
-                }
-                .spacing(space_xxs),
-            )
-            .on_press(if is_pinned {
-                Message::UnPinFromAppTray(*i)
-            } else {
-                Message::PinToAppTray(*i)
-            });
+                    Message::PinToAppTray(*i)
+                });
             list_column.push(divider::horizontal::light().into());
             list_column.push(pin_to_app_tray.into());
 
             if self.cur_group.is_some() {
                 list_column.push(divider::horizontal::light().into());
                 list_column.push(
-                    menu_button(text::body(REMOVE.clone()))
+                    self.menu_item(text::body(REMOVE.clone()))
                         .on_press(Message::SelectAction(MenuAction::Remove))
                         .into(),
                 );
+            }
+
+            // Applications can't be dragged to a folder with a finger.
+            if self.config.tablet_mode && self.config.groups.len() > 0 {
+                list_column.push(divider::horizontal::light().into());
+                for (group_idx, group) in self.config.groups.iter().enumerate() {
+                    if self.cur_group != Some(group_idx) {
+                        list_column.push(
+                            self.menu_item(text::body(fl!("move-to", folder = group.name())))
+                                .on_press(Message::SelectAction(MenuAction::MoveTo(group_idx)))
+                                .into(),
+                        );
+                    }
+                }
             }
 
             return autosize(
@@ -1415,6 +1519,12 @@ impl cosmic::Application for CosmicAppLibrary {
             .max_width(300.)
             .into();
         }
+        let tablet_mode = self.config.tablet_mode;
+        let dialog_padding = if tablet_mode {
+            [TABLET_BUTTON_PADDING, space_s]
+        } else {
+            [space_xxs, space_s]
+        };
         if id == *NEW_GROUP_WINDOW_ID {
             let Some(group_name) = self.new_group.as_ref() else {
                 return container(space::horizontal())
@@ -1437,13 +1547,13 @@ impl cosmic::Application for CosmicAppLibrary {
                     button::custom(text::body(SAVE.as_str()).center().width(Length::Fill))
                         .class(Button::Suggested)
                         .on_press(Message::SubmitNewGroup)
-                        .padding([space_xxs, space_s])
+                        .padding(dialog_padding)
                         .width(142),
                 )
                 .secondary_action(
                     button::custom(text::body(CANCEL.as_str()).center().width(Length::Fill))
                         .on_press(Message::CancelNewGroup)
-                        .padding([space_xxs, space_s])
+                        .padding(dialog_padding)
                         .width(142),
                 )
                 .width(Length::Fixed(432.0));
@@ -1460,13 +1570,13 @@ impl cosmic::Application for CosmicAppLibrary {
                         .id(SUBMIT_DELETE_ID.clone())
                         .class(Button::Destructive)
                         .on_press(Message::ConfirmDelete)
-                        .padding([space_xxs, space_s])
+                        .padding(dialog_padding)
                         .width(142),
                 )
                 .secondary_action(
                     button::custom(text::body(CANCEL.to_string()).center().width(Length::Fill))
                         .on_press(Message::CancelDelete)
-                        .padding([space_xxs, space_s])
+                        .padding(dialog_padding)
                         .width(142),
                 )
                 .width(Length::Fixed(432.0));
@@ -1475,7 +1585,13 @@ impl cosmic::Application for CosmicAppLibrary {
         }
 
         let cur_group = self.current_group();
+        let top_row_height = if tablet_mode { 80.0 } else { 96.0 };
         let top_row = if self.cur_group.is_none() {
+            let (search_width, search_size, search_padding) = if tablet_mode {
+                (560.0, 16, 8)
+            } else {
+                (400.0, 14, 0)
+            };
             row![
                 container(
                     search_input(SEARCH_PLACEHOLDER.as_str(), self.search_value.as_str())
@@ -1483,12 +1599,13 @@ impl cosmic::Application for CosmicAppLibrary {
                         .on_paste(Message::InputChanged)
                         .on_submit(|_| Message::StartCurAppFocus)
                         .style(TextInput::Search)
-                        .width(Length::Fixed(400.0))
-                        .size(14)
+                        .width(Length::Fixed(search_width))
+                        .size(search_size)
+                        .padding([search_padding, space_xxs])
                         .id(SEARCH_ID.clone())
                 )
                 .align_y(Vertical::Center)
-                .height(Length::Fixed(96.0))
+                .height(Length::Fixed(top_row_height))
             ]
             .align_y(Alignment::Center)
             .spacing(space_xxs)
@@ -1524,7 +1641,7 @@ impl cosmic::Application for CosmicAppLibrary {
                                 b = b.on_press(Message::StartEditName(cur_group.name()));
                             }
                             container(b)
-                                .height(Length::Fixed(96.0))
+                                .height(Length::Fixed(top_row_height))
                                 .align_y(Vertical::Center)
                         },
                         text(fl!("rename")),
@@ -1541,7 +1658,7 @@ impl cosmic::Application for CosmicAppLibrary {
                             .class(Button::Icon)
                             .on_press_maybe(self.cur_group.map(Message::Delete))
                         )
-                        .height(Length::Fixed(96.0))
+                        .height(Length::Fixed(top_row_height))
                         .align_y(Vertical::Center),
                         text(fl!("delete")),
                         tooltip::Position::Bottom
@@ -1555,6 +1672,7 @@ impl cosmic::Application for CosmicAppLibrary {
         };
 
         // TODO grid widget in libcosmic
+        let columns = self.columns();
         let app_grid_list: Vec<_> = self
             .entry_path_input
             .iter()
@@ -1587,15 +1705,16 @@ impl cosmic::Application for CosmicAppLibrary {
                     self.menu.is_none().then_some(Message::StartDrag(i)),
                     self.menu.is_none().then_some(Message::FinishDrag(false)),
                     self.menu.is_none().then_some(Message::CancelDrag),
+                    tablet_mode,
                 );
 
                 b.into()
             })
-            .chunks(7)
+            .chunks(columns)
             .into_iter()
             .map(|row_chunk| {
                 let mut new_row = row_chunk.collect_vec();
-                let missing = 7 - new_row.len();
+                let missing = columns - new_row.len();
                 if missing > 0 {
                     new_row.push(
                         iced::widget::space::horizontal()
@@ -1607,26 +1726,37 @@ impl cosmic::Application for CosmicAppLibrary {
             })
             .collect();
 
-        let app_scrollable = container(
-            scrollable(
-                column(app_grid_list)
-                    .width(Length::Fill)
-                    .spacing(space_xxs)
-                    // padding on top needed to avoid focus highlight clipping
-                    .padding([4, space_xxl, space_xxs, space_xxl]),
-            )
-            .on_scroll(|viewport| Message::ScrollYOffset(viewport.absolute_offset().y))
-            .id(self.scrollable_id.clone())
-            .height(Length::Fill),
+        let grid_margin = if tablet_mode {
+            TABLET_MARGIN as u16
+        } else {
+            space_xxl
+        };
+        let app_scrollable = scrollable(
+            column(app_grid_list)
+                .width(Length::Fill)
+                .spacing(space_xxs)
+                // padding on top needed to avoid focus highlight clipping
+                .padding([4, grid_margin, space_xxs, grid_margin]),
         )
-        .max_height(444.0);
+        .id(self.scrollable_id.clone())
+        .height(Length::Fill);
+        let app_scrollable = if tablet_mode {
+            container(app_scrollable)
+        } else {
+            container(
+                app_scrollable
+                    .on_scroll(|viewport| Message::ScrollYOffset(viewport.absolute_offset().y)),
+            )
+            .max_height(444.0)
+        };
 
         // TODO use the spacing variables from the theme
-        let (group_icon_size, h_padding, group_width) = if self.config.groups.len() + 1 > 15 {
-            (16.0, space_xxs, 96.0)
-        } else {
-            (32.0, space_s, 128.0)
-        };
+        let (group_icon_size, h_padding, group_width) =
+            if self.config.groups.len() + 1 > 15 && !tablet_mode {
+                (16.0, space_xxs, 96.0)
+            } else {
+                (32.0, space_s, 128.0)
+            };
         let group_height =
             group_icon_size + 21.0 + (space_none as f32) + (space_xxs as f32) + (space_s as f32);
 
@@ -1651,8 +1781,13 @@ impl cosmic::Application for CosmicAppLibrary {
                 .width(Length::Fixed(group_width))
                 .class(if is_active {
                     Button::Custom {
-                        active: Box::new(|focused, theme| {
-                            theme.pressed(focused, false, &Button::IconVertical)
+                        active: Box::new(move |focused, theme| {
+                            if tablet_mode {
+                                // The pressed style hardly differs from the background here.
+                                theme.hovered(focused, false, &Button::IconVertical)
+                            } else {
+                                theme.pressed(focused, false, &Button::IconVertical)
+                            }
                         }),
                         disabled: Box::new(|theme| theme.disabled(&Button::IconVertical)),
                         hovered: Box::new(|focused, theme| {
@@ -1730,6 +1865,28 @@ impl cosmic::Application for CosmicAppLibrary {
         ]
         .align_x(Alignment::Center);
 
+        if tablet_mode {
+            return mouse_area(
+                container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .class(theme::Container::Custom(Box::new(|theme| {
+                        let t = theme.cosmic();
+                        container::Style {
+                            text_color: Some(t.on_bg_color().into()),
+                            icon_color: Some(t.on_bg_color().into()),
+                            // Opaque, so that the windows below don't have to be drawn.
+                            background: Some(Color::from(t.background(false).base).into()),
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                            snap: true,
+                        }
+                    }))),
+            )
+            .on_press(Message::CloseContextMenu)
+            .into();
+        }
+
         let window = container(content)
             .height(Length::Fixed(690.))
             .max_height(690)
@@ -1792,9 +1949,14 @@ impl cosmic::Application for CosmicAppLibrary {
                 {
                     Some(Message::CloseContextMenu)
                 }
+                cosmic::iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                    if id == SurfaceId::RESERVED =>
+                {
+                    Some(Message::CloseContextMenu)
+                }
                 cosmic::iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key,
-                    text: _,
+                    text,
                     modifiers,
                     ..
                 }) => match key {
@@ -1830,10 +1992,23 @@ impl cosmic::Application for CosmicAppLibrary {
                     {
                         Some(Message::KeyboardNav(keyboard_nav::Action::FocusNext))
                     }
+                    Key::Character(_)
+                        if matches!(status, iced::event::Status::Ignored)
+                            && !modifiers.control()
+                            && !modifiers.alt()
+                            && !modifiers.logo() =>
+                    {
+                        text.map(|text| Message::TypeToSearch(text.to_string()))
+                    }
                     _ => None,
                 },
                 cosmic::iced::Event::Window(WindowEvent::Opened { position: _, size }) => {
                     Some(Message::Opened(size, id))
+                }
+                cosmic::iced::Event::Window(WindowEvent::Resized(size))
+                    if id == SurfaceId::RESERVED =>
+                {
+                    Some(Message::Resized(size))
                 }
                 cosmic::iced::Event::PlatformSpecific(PlatformSpecific::Wayland(
                     wayland::Event::Output(event, _),
