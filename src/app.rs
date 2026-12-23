@@ -96,6 +96,7 @@ use crate::app_group::{AppGroup, AppLibraryConfig};
 use crate::fl;
 use crate::subscriptions::desktop_files::desktop_files;
 use crate::widgets::application::{AppletString, ApplicationButton};
+use crate::widgets::fling::Fling;
 
 /// Shared zbus session connection for reuse
 pub static SHARED_ZBUS_SESSION: OnceLock<Option<zbus::Connection>> = OnceLock::new();
@@ -1741,7 +1742,7 @@ impl cosmic::Application for CosmicAppLibrary {
         .id(self.scrollable_id.clone())
         .height(Length::Fill);
         let app_scrollable = if tablet_mode {
-            container(app_scrollable)
+            container(Fling::new(app_scrollable))
         } else {
             container(
                 app_scrollable
